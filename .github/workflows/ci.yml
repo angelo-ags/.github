@@ -1,0 +1,232 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+    outputs:
+      ci_status:
+        description: Overall CI status
+        value: ${{ jobs.ci-result.outputs.status }}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-languages:
+    name: Detect project languages
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      node: ${{ steps.detect.outputs.node }}
+      python: ${{ steps.detect.outputs.python }}
+      php: ${{ steps.detect.outputs.php }}
+      go: ${{ steps.detect.outputs.go }}
+      rust: ${{ steps.detect.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Detect languages
+        id: detect
+        shell: bash
+        run: |
+          detect() {
+            local name="$1" found=false
+            shift
+            for file in "$@"; do
+              [[ -e "$file" ]] && found=true
+            done
+            echo "${name}=${found}" >> "$GITHUB_OUTPUT"
+            echo "- ${name}: ${found}" >> "$GITHUB_STEP_SUMMARY"
+          }
+          detect node package.json
+          detect python pyproject.toml requirements.txt setup.py
+          detect php composer.json
+          detect go go.mod
+          detect rust Cargo.toml
+
+  security:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Run Gitleaks
+        env:
+          VERSION: "8.30.1"
+          SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/gitleaks.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" -o "$archive"
+          echo "${SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "${RUNNER_TEMP}/gitleaks" git --redact --verbose .
+
+  node:
+    name: Node.js (${{ matrix.node }})
+    needs: detect-languages
+    if: needs.detect-languages.outputs.node == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Detect package manager
+        id: pm
+        shell: bash
+        run: |
+          name=npm cache="" install="npm install"
+          if [[ -f pnpm-lock.yaml ]]; then
+            name=pnpm cache=pnpm install="pnpm install --frozen-lockfile"
+          elif [[ -f yarn.lock ]]; then
+            name=yarn cache=yarn install="yarn install --frozen-lockfile"
+            [[ -f .yarnrc.yml ]] && install="yarn install --immutable"
+          elif [[ -f package-lock.json ]]; then
+            cache=npm install="npm ci"
+          fi
+          {
+            echo "name=${name}"
+            echo "cache=${cache}"
+            echo "install=${install}"
+          } >> "$GITHUB_OUTPUT"
+      - run: corepack enable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: ${{ steps.pm.outputs.cache }}
+      - name: Install dependencies
+        run: ${{ steps.pm.outputs.install }}
+      - name: Run project scripts
+        env:
+          PM: ${{ steps.pm.outputs.name }}
+        shell: bash
+        run: |
+          for script in lint typecheck test build; do
+            if node -e "process.exit(require('./package.json').scripts?.['${script}'] ? 0 : 1)"; then
+              echo "::group::${script}"
+              "$PM" run "$script"
+              echo "::endgroup::"
+            fi
+          done
+
+  python:
+    name: Python (${{ matrix.python }})
+    needs: detect-languages
+    if: needs.detect-languages.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            pyproject.toml
+            setup.py
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff pytest
+          if [[ -f requirements.txt ]]; then pip install -r requirements.txt; fi
+          if [[ -f pyproject.toml || -f setup.py ]]; then pip install -e ".[dev]"; fi
+      - name: Lint and format
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Run tests
+        run: |
+          code=0
+          pytest || code=$?
+          # 5 = aucun test trouvé
+          if [[ $code -ne 0 && $code -ne 5 ]]; then exit "$code"; fi
+
+  php:
+    name: PHP 8.3
+    needs: detect-languages
+    if: needs.detect-languages.outputs.php == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: "8.3"
+          tools: composer:v2
+      - run: composer validate --strict
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - run: composer audit
+      - name: Run PHPUnit
+        run: |
+          if [[ -x vendor/bin/phpunit ]]; then vendor/bin/phpunit; fi
+
+  go:
+    name: Go
+    needs: detect-languages
+    if: needs.detect-languages.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15
+
+  rust:
+    name: Rust
+    needs: detect-languages
+    if: needs.detect-languages.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  ci-result:
+    name: CI result
+    if: always()
+    needs: [detect-languages, security, node, python, php, go, rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      status: ${{ steps.result.outputs.status }}
+    steps:
+      - name: Check overall result
+        id: result
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "## CI result" >> "$GITHUB_STEP_SUMMARY"
+          jq -r 'to_entries[] | "- \(.key): \(.value.result)"' <<< "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$FAILED" == "true" ]]; then
+            echo "status=failure" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "status=success" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,30 @@
+name: PR title
+
+on:
+  workflow_call:
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  semantic-title:
+    name: Validate Conventional Commit title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check pull request title
+        uses: amannn/action-semantic-pull-request@b0fd9c20aede61f407aa35cbbc880859a51ceac5 # v6.1.5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write validation summary
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          echo "## Pull request title: ${STATUS}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Expected format: type(scope): description" >> "$GITHUB_STEP_SUMMARY"
